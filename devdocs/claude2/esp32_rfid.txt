@@ -1,0 +1,267 @@
+/*
+ * ESP32-1: RFID Reader Module
+ * Hardware: ESP32 DevKit + RC522 RFID Reader
+ * 
+ * Wiring:
+ * RC522 → ESP32
+ * SDA   → GPIO 5
+ * SCK   → GPIO 18
+ * MOSI  → GPIO 23
+ * MISO  → GPIO 19
+ * IRQ   → (not connected)
+ * GND   → GND
+ * RST   → GPIO 22
+ * 3.3V  → 3.3V
+ */
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <ArduinoJson.h>
+
+// ============================================
+// CONFIGURATION
+// ============================================
+const char* WIFI_SSID = "YOUR_WIFI_SSID";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+
+// MQTT (HiveMQ Cloud)
+const char* MQTT_BROKER = "xxxxx.hivemq.cloud";
+const int MQTT_PORT = 8883;
+const char* MQTT_USERNAME = "your_mqtt_username";
+const char* MQTT_PASSWORD = "your_mqtt_password";
+const char* MQTT_CLIENT_ID = "esp32_rfid_reader";
+
+// RC522 Pins
+#define RST_PIN 22
+#define SS_PIN 5
+
+// Topics
+#define TOPIC_SCAN "lab/rfid/scan"
+#define TOPIC_RESPONSE "lab/rfid/response"
+#define TOPIC_HEALTH "lab/health/esp32_rfid"
+
+// ============================================
+// OBJECTS
+// ============================================
+MFRC522 rfid(SS_PIN, RST_PIN);
+WiFiClientSecure espClient;
+PubSubClient mqtt(espClient);
+
+// ============================================
+// STATE
+// ============================================
+String lastScannedUID = "";
+unsigned long lastScanTime = 0;
+const unsigned long SCAN_COOLDOWN = 3000; // 3 seconds between scans
+unsigned long lastHeartbeat = 0;
+const unsigned long HEARTBEAT_INTERVAL = 30000; // 30 seconds
+
+// ============================================
+// SETUP
+// ============================================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n🚀 ESP32-1 RFID Reader Starting...");
+
+  // Initialize SPI
+  SPI.begin();
+  
+  // Initialize RC522
+  rfid.PCD_Init();
+  Serial.println("✅ RC522 Initialized");
+  
+  // Show reader version
+  rfid.PCD_DumpVersionToSerial();
+
+  // Connect WiFi
+  connectWiFi();
+
+  // Setup MQTT
+  espClient.setInsecure(); // For testing only - use proper cert in production
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(1024); // Increase buffer for JSON
+
+  connectMQTT();
+
+  Serial.println("✅ System Ready - Waiting for RFID cards...\n");
+}
+
+// ============================================
+// MAIN LOOP
+// ============================================
+void loop() {
+  // Maintain MQTT connection
+  if (!mqtt.connected()) {
+    connectMQTT();
+  }
+  mqtt.loop();
+
+  // Send heartbeat
+  if (millis() - lastHeartbeat > HEARTBEAT_INTERVAL) {
+    sendHeartbeat();
+    lastHeartbeat = millis();
+  }
+
+  // Check for RFID card
+  if (!rfid.PICC_IsNewCardPresent()) {
+    return;
+  }
+
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  // Read UID
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    uid += String(rfid.uid.uidByte[i] < 0x10 ? "0" : "");
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+  uid.toUpperCase();
+
+  // Cooldown check (prevent multiple scans)
+  if (uid == lastScannedUID && (millis() - lastScanTime < SCAN_COOLDOWN)) {
+    Serial.println("⏳ Cooldown active, ignoring scan");
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+    return;
+  }
+
+  // Process scan
+  handleRFIDScan(uid);
+  
+  lastScannedUID = uid;
+  lastScanTime = millis();
+
+  // Halt card
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
+
+// ============================================
+// WIFI CONNECTION
+// ============================================
+void connectWiFi() {
+  Serial.print("📡 Connecting to WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("\n✅ WiFi Connected");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ============================================
+// MQTT CONNECTION
+// ============================================
+void connectMQTT() {
+  while (!mqtt.connected()) {
+    Serial.print("📡 Connecting to MQTT...");
+
+    if (mqtt.connect(MQTT_CLIENT_ID, MQTT_USERNAME, MQTT_PASSWORD)) {
+      Serial.println(" ✅ Connected");
+      
+      // Subscribe to response topic
+      mqtt.subscribe(TOPIC_RESPONSE);
+      Serial.println("✅ Subscribed to response topic");
+    } else {
+      Serial.print(" ❌ Failed, rc=");
+      Serial.println(mqtt.state());
+      delay(5000);
+    }
+  }
+}
+
+// ============================================
+// MQTT CALLBACK
+// ============================================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  Serial.print("📨 MQTT Message [");
+  Serial.print(topic);
+  Serial.println("]");
+
+  // Parse JSON response
+  StaticJsonDocument<512> doc;
+  DeserializationError error = deserializeJson(doc, payload, length);
+
+  if (error) {
+    Serial.print("❌ JSON parse failed: ");
+    Serial.println(error.c_str());
+    return;
+  }
+
+  bool allowed = doc["allowed"];
+  const char* action = doc["action"];
+  const char* memberName = doc["member"]["name"];
+  const char* message = doc["message"];
+
+  // Visual/Audio feedback (add buzzer/LED if needed)
+  if (allowed) {
+    Serial.println("✅ ACCESS GRANTED");
+    Serial.print("   Member: ");
+    Serial.println(memberName);
+    Serial.print("   Action: ");
+    Serial.println(action);
+    Serial.print("   Message: ");
+    Serial.println(message);
+    // TODO: Green LED / Success beep
+  } else {
+    Serial.println("❌ ACCESS DENIED");
+    Serial.print("   Reason: ");
+    Serial.println(message);
+    // TODO: Red LED / Error beep
+  }
+}
+
+// ============================================
+// HANDLE RFID SCAN
+// ============================================
+void handleRFIDScan(String uid) {
+  Serial.println("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  Serial.println("📇 RFID CARD DETECTED");
+  Serial.print("   UID: ");
+  Serial.println(uid);
+  Serial.println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+
+  // Create JSON payload
+  StaticJsonDocument<256> doc;
+  doc["rfidUid"] = uid;
+  doc["deviceId"] = "esp32_rfid";
+  doc["timestamp"] = millis();
+
+  char buffer[256];
+  serializeJson(doc, buffer);
+
+  // Publish to MQTT
+  if (mqtt.publish(TOPIC_SCAN, buffer)) {
+    Serial.println("✅ Scan published to server");
+  } else {
+    Serial.println("❌ Failed to publish scan");
+  }
+}
+
+// ============================================
+// SEND HEARTBEAT
+// ============================================
+void sendHeartbeat() {
+  StaticJsonDocument<256> doc;
+  doc["status"] = "online";
+  doc["uptime"] = millis();
+  doc["freeHeap"] = ESP.getFreeHeap();
+  doc["wifiRSSI"] = WiFi.RSSI();
+  doc["readerVersion"] = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+
+  char buffer[256];
+  serializeJson(doc, buffer);
+
+  mqtt.publish(TOPIC_HEALTH, buffer);
+  Serial.println("💓 Heartbeat sent");
+}

@@ -1,0 +1,359 @@
+/*
+ * ESP32-2: Relay Controller Module
+ * Hardware: ESP32 DevKit + 8-Channel Relay Module + Manual Switches
+ * 
+ * Relay Wiring (Active LOW):
+ * Relay IN1 → GPIO 13 (Fan 1)
+ * Relay IN2 → GPIO 12 (Light 1)
+ * Relay IN3 → GPIO 14 (Fan 2)
+ * Relay IN4 → GPIO 27 (Light 2)
+ * Relay IN5 → GPIO 26 (Fan 3)
+ * Relay IN6 → GPIO 25 (Light 3)
+ * Relay IN7 → GPIO 33 (Fan 4)
+ * Relay IN8 → GPIO 32 (Light 4)
+ * 
+ * Manual Switch Wiring (with pull-up resistors):
+ * Switch 1 → GPIO 34 (Fan 1 override)
+ * Switch 2 → GPIO 35 (Light 1 override)
+ * Switch 3 → GPIO 36 (Fan 2 override)
+ * Switch 4 → GPIO 39 (Light 2 override)
+ * Switch 5 → GPIO 4  (Fan 3 override)
+ * Switch 6 → GPIO 2  (Light 3 override)
+ * Switch 7 → GPIO 15 (Fan 4 override)
+ * Switch 8 → GPIO 0  (Light 4 override)
+ * 
+ * Each switch connects GPIO to GND when pressed (active LOW)
+ */
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+
+// ============================================
+// CONFIGURATION
+// ============================================
+const char* WIFI_SSID = "YOUR_WIFI_SSID";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+
+// MQTT (HiveMQ Cloud)
+const char* MQTT_BROKER = "xxxxx.hivemq.cloud";
+const int MQTT_PORT = 8883;
+const char* MQTT_USERNAME = "your_mqtt_username";
+const char* MQTT_PASSWORD = "your_mqtt_password";
+const char* MQTT_CLIENT_ID = "esp32_relay_controller";
+
+// Topics
+#define TOPIC_COMMAND "lab/relay/command"
+#define TOPIC_STATUS "lab/relay/status"
+#define TOPIC_SWITCH "lab/switch/state"
+#define TOPIC_HEALTH "lab/health/esp32_relay"
+
+// ============================================
+// DEVICE CONFIGURATION
+// ============================================
+struct Device {
+  const char* name;
+  uint8_t relayPin;
+  uint8_t switchPin;
+  bool currentState;
+  bool lastSwitchState;
+  unsigned long lastDebounceTime;
+};
+
+Device devices[8] = {
+  {"fan_1",   13, 34, false, HIGH, 0},
+  {"light_1", 12, 35, false, HIGH, 0},
+  {"fan_2",   14, 36, false, HIGH, 0},
+  {"light_2", 27, 39, false, HIGH, 0},
+  {"fan_3",   26, 4,  false, HIGH, 0},
+  {"light_3", 25, 2,  false, HIGH, 0},
+  {"fan_4",   33, 15, false, HIGH, 0},
+  {"light_4", 32, 0,  false, HIGH, 0},
+};
+
+const unsigned long DEBOUNCE_DELAY = 50; // ms
+const unsigned long HEARTBEAT_INTERVAL = 30000; // 30 seconds
+
+// ============================================
+// OBJECTS
+// ============================================
+WiFiClientSecure espClient;
+PubSubClient mqtt(espClient);
+
+unsigned long lastHeartbeat = 0;
+
+// ============================================
+// SETUP
+// ============================================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n🚀 ESP32-2 Relay Controller Starting...");
+
+  // Initialize relay pins (Active LOW - HIGH = OFF)
+  for (int i = 0; i < 8; i++) {
+    pinMode(devices[i].relayPin, OUTPUT);
+    digitalWrite(devices[i].relayPin, HIGH); // Turn OFF
+    Serial.print("✅ Relay ");
+    Serial.print(devices[i].name);
+    Serial.print(" initialized on GPIO ");
+    Serial.println(devices[i].relayPin);
+  }
+
+  // Initialize switch pins (with internal pull-up)
+  for (int i = 0; i < 8; i++) {
+    pinMode(devices[i].switchPin, INPUT_PULLUP);
+    Serial.print("✅ Switch ");
+    Serial.print(devices[i].name);
+    Serial.print(" initialized on GPIO ");
+    Serial.println(devices[i].switchPin);
+  }
+
+  // Connect WiFi
+  connectWiFi();
+
+  // Setup MQTT
+  espClient.setInsecure(); // For testing - use proper cert in production
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(2048);
+
+  connectMQTT();
+
+  // Send initial status
+  publishAllStates();
+
+  Serial.println("✅ System Ready - Listening for commands...\n");
+}
+
+// ============================================
+// MAIN LOOP
+// ============================================
+void loop() {
+  // Maintain MQTT connection
+  if (!mqtt.connected()) {
+    connectMQTT();
+  }
+  mqtt.loop();
+
+  // Monitor manual switches
+  checkManualSwitches();
+
+  // Send heartbeat
+  if (millis() - lastHeartbeat > HEARTBEAT_INTERVAL) {
+    sendHeartbeat();
+    lastHeartbeat = millis();
+  }
+}
+
+// ============================================
+// WIFI CONNECTION
+// ============================================
+void connectWiFi() {
+  Serial.print("📡 Connecting to WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println("\n✅ WiFi Connected");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ============================================
+// MQTT CONNECTION
+// ============================================
+void connectMQTT() {
+  while (!mqtt.connected()) {
+    Serial.print("📡 Connecting to MQTT...");
+
+    if (mqtt.connect(MQTT_CLIENT_ID, MQTT_USERNAME, MQTT_PASSWORD)) {
+      Serial.println(" ✅ Connected");
+      
+      // Subscribe to command topic
+      mqtt.subscribe(TOPIC_COMMAND);
+      Serial.println("✅ Subscribed to command topic");
+    } else {
+      Serial.print(" ❌ Failed, rc=");
+      Serial.println(mqtt.state());
+      delay(5000);
+    }
+  }
+}
+
+// ============================================
+// MQTT CALLBACK
+// ============================================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  Serial.print("📨 MQTT Command Received: ");
+
+  // Parse JSON
+  StaticJsonDocument<512> doc;
+  DeserializationError error = deserializeJson(doc, payload, length);
+
+  if (error) {
+    Serial.print("❌ JSON parse failed: ");
+    Serial.println(error.c_str());
+    return;
+  }
+
+  const char* deviceName = doc["device"];
+  const char* action = doc["action"];
+  const char* triggeredBy = doc["triggeredBy"] | "unknown";
+
+  Serial.print(deviceName);
+  Serial.print(" → ");
+  Serial.print(action);
+  Serial.print(" (");
+  Serial.print(triggeredBy);
+  Serial.println(")");
+
+  // Handle command
+  if (strcmp(deviceName, "all_devices") == 0) {
+    // Control all devices
+    bool state = (strcmp(action, "on") == 0);
+    for (int i = 0; i < 8; i++) {
+      setDeviceState(i, state, "mqtt");
+    }
+  } else if (strncmp(deviceName, "all_fans", 8) == 0) {
+    // Control all fans (indices 0, 2, 4, 6)
+    bool state = (strcmp(action, "on") == 0);
+    for (int i = 0; i < 8; i += 2) {
+      setDeviceState(i, state, "mqtt");
+    }
+  } else if (strncmp(deviceName, "all_lights", 10) == 0) {
+    // Control all lights (indices 1, 3, 5, 7)
+    bool state = (strcmp(action, "on") == 0);
+    for (int i = 1; i < 8; i += 2) {
+      setDeviceState(i, state, "mqtt");
+    }
+  } else {
+    // Control single device
+    for (int i = 0; i < 8; i++) {
+      if (strcmp(devices[i].name, deviceName) == 0) {
+        bool state = (strcmp(action, "on") == 0);
+        setDeviceState(i, state, "mqtt");
+        break;
+      }
+    }
+  }
+
+  // Publish updated states
+  publishAllStates();
+}
+
+// ============================================
+// SET DEVICE STATE
+// ============================================
+void setDeviceState(int index, bool state, const char* source) {
+  devices[index].currentState = state;
+  
+  // Active LOW relay (LOW = ON, HIGH = OFF)
+  digitalWrite(devices[index].relayPin, state ? LOW : HIGH);
+
+  Serial.print("⚡ ");
+  Serial.print(devices[index].name);
+  Serial.print(" → ");
+  Serial.print(state ? "ON" : "OFF");
+  Serial.print(" [");
+  Serial.print(source);
+  Serial.println("]");
+}
+
+// ============================================
+// CHECK MANUAL SWITCHES
+// ============================================
+void checkManualSwitches() {
+  for (int i = 0; i < 8; i++) {
+    int reading = digitalRead(devices[i].switchPin);
+
+    // Debounce logic
+    if (reading != devices[i].lastSwitchState) {
+      devices[i].lastDebounceTime = millis();
+    }
+
+    if ((millis() - devices[i].lastDebounceTime) > DEBOUNCE_DELAY) {
+      // Switch state has changed
+      if (reading == LOW && devices[i].lastSwitchState == HIGH) {
+        // Switch pressed - toggle device
+        bool newState = !devices[i].currentState;
+        setDeviceState(i, newState, "manual_switch");
+
+        // Publish switch event
+        publishSwitchEvent(i, newState);
+      }
+    }
+
+    devices[i].lastSwitchState = reading;
+  }
+}
+
+// ============================================
+// PUBLISH SWITCH EVENT
+// ============================================
+void publishSwitchEvent(int index, bool newState) {
+  StaticJsonDocument<256> doc;
+  doc["device"] = devices[index].name;
+  doc["state"] = newState;
+  doc["source"] = "manual_switch";
+  doc["timestamp"] = millis();
+
+  char buffer[256];
+  serializeJson(doc, buffer);
+
+  if (mqtt.publish(TOPIC_SWITCH, buffer)) {
+    Serial.print("📤 Switch state published: ");
+    Serial.println(devices[index].name);
+  }
+}
+
+// ============================================
+// PUBLISH ALL STATES
+// ============================================
+void publishAllStates() {
+  StaticJsonDocument<1024> doc;
+  JsonArray devicesArray = doc.createNestedArray("devices");
+
+  for (int i = 0; i < 8; i++) {
+    JsonObject device = devicesArray.createNestedObject();
+    device["name"] = devices[i].name;
+    device["state"] = devices[i].currentState;
+    device["relayPin"] = devices[i].relayPin;
+  }
+
+  doc["timestamp"] = millis();
+
+  char buffer[1024];
+  serializeJson(doc, buffer);
+
+  mqtt.publish(TOPIC_STATUS, buffer);
+  Serial.println("📤 All device states published");
+}
+
+// ============================================
+// SEND HEARTBEAT
+// ============================================
+void sendHeartbeat() {
+  StaticJsonDocument<512> doc;
+  doc["status"] = "online";
+  doc["uptime"] = millis();
+  doc["freeHeap"] = ESP.getFreeHeap();
+  doc["wifiRSSI"] = WiFi.RSSI();
+
+  // Include device states
+  JsonArray devicesArray = doc.createNestedArray("devices");
+  for (int i = 0; i < 8; i++) {
+    JsonObject device = devicesArray.createNestedObject();
+    device["name"] = devices[i].name;
+    device["state"] = devices[i].currentState;
+  }
+
+  char buffer[512];
+  serializeJson(doc, buffer);
+
+  mqtt.publish(TOPIC_HEALTH, buffer);
+  Serial.println("💓 Heartbeat sent");
+}
